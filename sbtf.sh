@@ -55,20 +55,46 @@ load() {
   NOTIFIED=$(jq -r '.notified // ""' "$DATA" 2>/dev/null) || NOTIFIED=""
   [ -n "$T_UP" ] || T_UP=0
   [ -n "$T_DOWN" ] || T_DOWN=0
-  while IFS=$'\t' read -r k u d; do
+  local leg_up=0 leg_dn=0 dk
+  # 分隔符必须用非空白字符：IFS 里含制表符时，首列为空会被 bash 当作前导空白吞掉，
+  # 导致 up/down 整体左移（历史上就踩过这个坑）
+  while IFS='|' read -r k u d; do
     [ -n "${k:-}" ] || continue
+    [[ "$k" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { leg_up=$(( leg_up + ${u:-0} )); leg_dn=$(( leg_dn + ${d:-0} )); continue; }
     D_UP[$k]=${u:-0}; D_DOWN[$k]=${d:-0}
-  done < <(jq -r '(.days // {}) | to_entries[] | "\(.key)\t\(.value.up // 0)\t\(.value.down // 0)"' "$DATA" 2>/dev/null)
-  while IFS=$'\t' read -r k u d; do
+  done < <(jq -r '(.days // {}) | to_entries[] | "\(.key)|\(.value.up // 0)|\(.value.down // 0)"' "$DATA" 2>/dev/null)
+  if [ $(( leg_up + leg_dn )) -gt 0 ]; then
+    dk=$(date -d "@$(jq -r '.updated // 0' "$DATA" 2>/dev/null)" +%F 2>/dev/null) || dk=$(today_key)
+    [[ "$dk" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || dk=$(today_key)
+    D_UP[$dk]=$(( ${D_UP[$dk]:-0} + leg_up ))
+    D_DOWN[$dk]=$(( ${D_DOWN[$dk]:-0} + leg_dn ))
+  fi
+  while IFS='|' read -r k u d; do
     [ -n "${k:-}" ] || continue
     I_UP[$k]=${u:-0}; I_DOWN[$k]=${d:-0}
-  done < <(jq -r '(.inbounds // {}) | to_entries[] | "\(.key)\t\(.value.up // 0)\t\(.value.down // 0)"' "$DATA" 2>/dev/null)
+  done < <(jq -r '(.inbounds // {}) | to_entries[] | "\(.key)|\(.value.up // 0)|\(.value.down // 0)"' "$DATA" 2>/dev/null)
+}
+
+today_key() {
+  local d
+  d=$(date +%F 2>/dev/null)
+  [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || d=$(date +%Y-%m-%d 2>/dev/null)
+  [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || d=1970-01-01
+  printf '%s' "$d"
 }
 
 jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 flush() {
-  local tmp="$DATA.tmp" k first
+  local tmp="$DATA.tmp" k first su=0 sd=0
+  # 累计一律由"每日"汇总得出，保证「累计」与「今日/本月」永远自洽
+  if [ ${#D_UP[@]} -gt 0 ]; then
+    for k in "${!D_UP[@]}"; do
+      su=$(( su + ${D_UP[$k]:-0} ))
+      sd=$(( sd + ${D_DOWN[$k]:-0} ))
+    done
+  fi
+  T_UP=$su; T_DOWN=$sd
   {
     printf '{"total":{"up":%s,"down":%s},"days":{' "$T_UP" "$T_DOWN"
     first=1
@@ -142,7 +168,7 @@ poll_conn() {
   local -A n_up=() n_down=()
   json=$(api /connections 4) || return 0
   [ -n "$json" ] || return 0
-  while IFS=$'\t' read -r id tag cu cd; do
+  while IFS='|' read -r id tag cu cd; do
     [ -n "${id:-}" ] || continue
     tag="${tag:-unknown}"; cu="${cu:-0}"; cd="${cd:-0}"
     n_up[$id]=$cu; n_down[$id]=$cd
@@ -157,7 +183,9 @@ poll_conn() {
       I_DOWN[$tag]=$(( ${I_DOWN[$tag]:-0} + dd ))
     fi
   done < <(printf '%s' "$json" | jq -r '.connections[]? |
-      [(.id|tostring), (.inbound // "unknown"), (.upload // 0), (.download // 0)] | @tsv' 2>/dev/null)
+      [(.id|tostring),
+       ((.metadata.type // .inbound // "unknown") | split("/") | last),
+       (.upload // 0), (.download // 0)] | join("|")' 2>/dev/null)
   # 用本次快照替换基线，避免已关闭连接的记录无限增长
   C_UP=(); C_DOWN=()
   for id in "${!n_up[@]}"; do C_UP[$id]=${n_up[$id]}; C_DOWN[$id]=${n_down[$id]}; done
@@ -188,7 +216,7 @@ daemon() {
   load_conf
   load
   local line u d today ticks=0 last_day
-  today=$(date +%F)
+  today=$(today_key)
   trap 'flush; exit 0' TERM INT
   poll_conn
   while :; do
@@ -198,7 +226,7 @@ daemon() {
       [[ $line =~ \"down\"[[:space:]]*:[[:space:]]*([0-9]+) ]] && d=${BASH_REMATCH[1]}
       if [ "$u" -eq 0 ] && [ "$d" -eq 0 ]; then continue; fi
       ticks=$(( ticks + 1 ))
-      if [ $(( ticks % 30 )) -eq 0 ]; then today=$(date +%F); fi
+      if [ $(( ticks % 30 )) -eq 0 ]; then today=$(today_key); fi
       T_UP=$(( T_UP + u )); T_DOWN=$(( T_DOWN + d ))
       D_UP[$today]=$(( ${D_UP[$today]:-0} + u ))
       D_DOWN[$today]=$(( ${D_DOWN[$today]:-0} + d ))
@@ -216,7 +244,7 @@ show() {
   load_conf
   load
   local today ym yday kb limit pct
-  today=$(date +%F); ym=$(date +%Y-%m)
+  today=$(today_key); ym=$(date +%Y-%m)
   yday=$(date -d 'yesterday' +%F 2>/dev/null || date -v-1d +%F 2>/dev/null || echo '-')
 
   say ""
