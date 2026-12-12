@@ -53,15 +53,20 @@ load() {
   T_UP=$(jq -r '.total.up // 0' "$DATA" 2>/dev/null) || T_UP=0
   T_DOWN=$(jq -r '.total.down // 0' "$DATA" 2>/dev/null) || T_DOWN=0
   NOTIFIED=$(jq -r '.notified // ""' "$DATA" 2>/dev/null) || NOTIFIED=""
+  UPDATED=$(jq -r '.updated // 0' "$DATA" 2>/dev/null) || UPDATED=0
+  case "$UPDATED" in ''|*[!0-9]*) UPDATED=0 ;; esac
   [ -n "$T_UP" ] || T_UP=0
   [ -n "$T_DOWN" ] || T_DOWN=0
   local leg_up=0 leg_dn=0 dk
   # 分隔符必须用非空白字符：IFS 里含制表符时，首列为空会被 bash 当作前导空白吞掉，
   # 导致 up/down 整体左移（历史上就踩过这个坑）
   while IFS='|' read -r k u d; do
-    [ -n "${k:-}" ] || continue
-    [[ "$k" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { leg_up=$(( leg_up + ${u:-0} )); leg_dn=$(( leg_dn + ${d:-0} )); continue; }
-    D_UP[$k]=${u:-0}; D_DOWN[$k]=${d:-0}
+    # 非日期键（历史遗留的空键/脏键）不丢弃，统一归到 updated 所在日，避免数据凭空蒸发
+    if [[ "$k" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+      D_UP[$k]=${u:-0}; D_DOWN[$k]=${d:-0}
+    else
+      leg_up=$(( leg_up + ${u:-0} )); leg_dn=$(( leg_dn + ${d:-0} ))
+    fi
   done < <(jq -r '(.days // {}) | to_entries[] | "\(.key)|\(.value.up // 0)|\(.value.down // 0)"' "$DATA" 2>/dev/null)
   if [ $(( leg_up + leg_dn )) -gt 0 ]; then
     dk=$(date -d "@$(jq -r '.updated // 0' "$DATA" 2>/dev/null)" +%F 2>/dev/null) || dk=$(today_key)
@@ -129,6 +134,14 @@ api() { # api <path> [timeout]
 human() {
   awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB PB",u," ");i=1;while(b>=1024&&i<6){b/=1024;i++}
     if(i==1) printf "%d %s", b, u[i]; else printf "%.2f %s", b, u[i]}'
+}
+
+human_dur() { # 秒 -> 3分钟 / 2小时 / 5天
+  local s="${1:-0}"
+  if   [ "$s" -lt 60 ];   then printf '%s 秒' "$s"
+  elif [ "$s" -lt 3600 ]; then printf '%s 分钟' "$(( s / 60 ))"
+  elif [ "$s" -lt 86400 ];then printf '%s 小时' "$(( s / 3600 ))"
+  else printf '%s 天' "$(( s / 86400 ))"; fi
 }
 
 day_total() { # day_total <字段 up|down|sum> <日期>
@@ -215,8 +228,9 @@ daemon() {
   mkdir -p "$(dirname "$DATA")"
   load_conf
   load
-  local line u d today ticks=0 last_day
+  local line u d today ticks=0 last_day now last_flush
   today=$(today_key)
+  last_flush=$(date +%s)
   trap 'flush; exit 0' TERM INT
   poll_conn
   while :; do
@@ -227,11 +241,18 @@ daemon() {
       if [ "$u" -eq 0 ] && [ "$d" -eq 0 ]; then continue; fi
       ticks=$(( ticks + 1 ))
       if [ $(( ticks % 30 )) -eq 0 ]; then today=$(today_key); fi
+      # 兜底：today 为空会写出空日期键（历史踩过），宁可当场重取
+      [ -n "$today" ] || today=$(today_key)
       T_UP=$(( T_UP + u )); T_DOWN=$(( T_DOWN + d ))
       D_UP[$today]=$(( ${D_UP[$today]:-0} + u ))
       D_DOWN[$today]=$(( ${D_DOWN[$today]:-0} + d ))
       if [ $(( ticks % 10 )) -eq 0 ]; then poll_conn; fi
-      if [ $(( ticks % 30 )) -eq 0 ]; then flush; check_quota; fi
+      # 落盘：攒够 30 个事件，或距上次落盘超过 60 秒（轻量使用时保证文件不会长时间不动）
+      now=$(date +%s)
+      if [ $(( ticks % 30 )) -eq 0 ] || [ $(( now - last_flush )) -ge 60 ]; then
+        flush; last_flush=$now
+        [ $(( ticks % 30 )) -eq 0 ] && check_quota
+      fi
     done < <(curl -sN --max-time 0 "http://$API/traffic" 2>/dev/null)
     # 流中断（sing-box 重启 / 网络抖动）→ 落盘后重连
     flush
@@ -268,6 +289,23 @@ show() {
       "$(human "$kb")" "$MONTH_LIMIT_GB" "$pct"
   else
     printf '%s本月%s  合计 %s\n' "$W" "$N" "$(human "$kb")"
+  fi
+
+  # 存活提示：0 B 到底是没流量，还是采集停了/没权限读数据
+  local age=0
+  if [ ! -f "$DATA" ]; then
+    printf '%s注意%s  还没有数据文件 %s，确认服务已起：systemctl status sbtf\n' "$Y" "$N" "$DATA"
+  elif ! [ -r "$DATA" ]; then
+    printf '%s注意%s  无权读取 %s（试试 sudo sbtf）\n' "$Y" "$N" "$DATA"
+  elif [ "$UPDATED" -eq 0 ]; then
+    printf '%s注意%s  数据文件里没有时间戳，采集可能异常\n' "$Y" "$N"
+  else
+    age=$(( $(date +%s) - UPDATED ))
+    [ "$age" -lt 0 ] && age=0
+    if [ "$age" -gt 120 ]; then
+      printf '%s注意%s  已 %s 无新数据（采集可能已停：systemctl status sbtf）\n' \
+        "$Y" "$N" "$(human_dur "$age")"
+    fi
   fi
 
   if [ ${#I_UP[@]} -gt 0 ]; then
